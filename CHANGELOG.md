@@ -1,5 +1,33 @@
 # Changelog
 
+## [3.0.0] - 2026-12-19
+
+### Added
+- Built-in OAuth authorization server, same flow as `anki-generator`: dynamic client registration
+  (`/register`), PKCE (`/authorize`, `/token`), protected-resource metadata, and a consent page at
+  `/consent` with one **Authorize** button. Implemented in `youtube_mcp/oauth.py`.
+- Refresh tokens (90 days) and registered clients persisted in `OAUTH_STATE_PATH` (`/data/oauth.json` in
+  the image). Refresh tokens are stored as SHA-256 hashes only. Clients survive container restarts; the
+  access token (1 hour) is in memory only.
+- Streamable HTTP transport on `/mcp`, stateless: tools need no session, so a container restart is
+  invisible to a connected client.
+- Environment variables `MCP_BASE_URL` (public base URL, used as OAuth issuer and resource URL) and
+  `OAUTH_STATE_PATH`.
+- Docker image: `/data` owned by the `app` user (uid 1000), `OAUTH_STATE_PATH=/data/oauth.json`.
+- CI smoke tests on the container: `/mcp` answers 401 without a token behind a proxied Host header,
+  protected-resource metadata answers 200, `POST /register` answers 201, and `/data/oauth.json` exists.
+
+### Changed
+- **Breaking**: the connector must be re-created with the URL `https://<your-domain>/mcp` (it was
+  `https://<your-domain>/sse`). Claude asks for consent once more after the new connector is added.
+- The CI "SSE accepts a proxied Host header" smoke test is replaced by the checks above.
+- `server.py` uses `MCPServer` with `streamable_http_app()` instead of the SSE app.
+
+### Removed
+- **Breaking**: the legacy SSE transport: `/sse` and `/messages/` are no longer served. Reason: Claude
+  stopped falling back from Streamable HTTP to legacy SSE and now only sends `POST /sse`, which the server
+  answered with 405.
+
 ## [2.0.2] - 2026-10-26
 
 ### Fixed

@@ -76,19 +76,41 @@ jobs:
           echo "::error::Container did not become healthy within 30s"
           exit 1
 
-      - name: Smoke test - SSE accepts a proxied Host header
+      - name: Smoke test - OAuth and MCP endpoints accept a proxied Host header
         run: |
-          docker run -d --name mcp-sse -p 5001:5000 youtube-metadata-mcp:ci
-          trap 'docker rm -f mcp-sse || true' EXIT
+          docker run -d --name mcp-oauth -p 5001:5000 -e MCP_BASE_URL=https://mcp.example.org youtube-metadata-mcp:ci
+          trap 'docker rm -f mcp-oauth || true' EXIT
           for i in $(seq 1 30); do
             curl -sf -o /dev/null http://127.0.0.1:5001/health && break
             sleep 1
           done
           # Behind the reverse proxy every request carries the public Host header.
-          # The MCP SDK's default rejects it with 421; /sse must answer 200.
-          code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' -H 'Host: mcp.example.org' http://127.0.0.1:5001/sse || true)
-          echo "GET /sse with public Host -> ${code}"
+          # The MCP SDK's default rejects it with 421; the endpoints must not.
+          host='Host: mcp.example.org'
+          base=http://127.0.0.1:5001
+
+          # No token: /mcp must answer 401 (not 421).
+          code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' -X POST -H "$host" \
+            -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+            -d '{}' "$base/mcp" || true)
+          echo "POST /mcp without token -> ${code}"
+          test "$code" = "401"
+
+          code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' -H "$host" \
+            "$base/.well-known/oauth-protected-resource/mcp" || true)
+          echo "GET /.well-known/oauth-protected-resource/mcp -> ${code}"
           test "$code" = "200"
+
+          code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' -X POST -H "$host" \
+            -H 'Content-Type: application/json' \
+            -d '{"client_name":"ci","redirect_uris":["https://example.org/cb"]}' \
+            "$base/register" || true)
+          echo "POST /register -> ${code}"
+          test "$code" = "201"
+
+          # Client registration must have persisted the OAuth state file.
+          docker exec mcp-oauth test -f /data/oauth.json
+          echo "/data/oauth.json exists"
 
       - name: Smoke test - yt-dlp available
         run: docker run --rm --entrypoint python youtube-metadata-mcp:ci -m yt_dlp --version
