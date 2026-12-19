@@ -4,9 +4,10 @@ Guidance for Claude Code when working in this repository.
 
 ## Project overview
 
-`youtube-metadata-mcp` is an MCP server (FastMCP + Starlette) that exposes two tools over SSE —
-`get_transcript` and `get_metadata` — backed by `yt-dlp`. It runs as a Docker container behind a reverse
-proxy that handles auth; the server itself has none. Consumer: the Claude.ai connector at `/sse`.
+`youtube-metadata-mcp` is an MCP server (MCPServer from the `mcp` SDK + Starlette) that exposes two tools
+over Streamable HTTP on `/mcp` — `get_transcript` and `get_metadata` — backed by `yt-dlp`. It runs as a
+Docker container with its own built-in OAuth authorization server (dynamic client registration, PKCE,
+consent page with one Authorize button). Consumer: the Claude.ai connector at `https://<domain>/mcp`.
 
 ## Architecture
 
@@ -21,14 +22,29 @@ youtube_mcp/
   ytdlp.py       # subprocess wrappers around yt-dlp: fetch_subtitles(video_id, lang) ->
                  # (vtt_text, actual_lang), fetch_metadata(video_id) -> dict. All I/O and
                  # subprocess handling lives here, isolated from transcript.py.
-  server.py      # FastMCP @mcp.tool() definitions + the Starlette `app` (SSE mount + GET /health)
+  oauth.py       # SimpleOAuthProvider (OAuthAuthorizationServerProvider): clients, codes, access and
+                 # hashed refresh tokens, persisted to OAUTH_STATE_PATH; consent_response() for the
+                 # /consent page. The only file that does auth I/O.
+  server.py      # MCPServer @mcp.tool() definitions, the /consent and /health custom routes, and the
+                 # Starlette `app` = mcp.streamable_http_app(streamable_http_path="/mcp", stateless_http=True)
 tests/
   fixtures/rolling_autosub_excerpt.fr.vtt   # REAL data (first 3 min of xjaqUJ_48k0) — do not modify
   ...
 ```
 
 The old root-level `server.py`, `api_keys.json` and `GEMINI.md` are gone; there is no n8n compatibility
-layer anymore.
+layer anymore. The legacy SSE transport (`/sse`, `/messages/`) is gone too: Claude only sends Streamable
+HTTP now.
+
+### OAuth flow
+
+The SDK serves `/authorize`, `/token`, `/register`, `/.well-known/oauth-authorization-server`
+and `/.well-known/oauth-protected-resource/mcp`; do not reimplement them. `oauth.py` supplies the provider
+behind them and the consent page at `/consent?session=...`: the client is redirected there, the user clicks
+Authorize, the approval produces a single-use code and a 302 back to the client's redirect URI. Lifetimes
+(`oauth.py` constants): access token 3600 s (memory only), refresh token 90 days (persisted), code 300 s,
+pending consent 600 s. The state file holds clients and refresh tokens keyed by SHA-256; it is written
+atomically with mode 0600. Mirrors `azazel/anki-generator/app/oauth.py` in homelab-infra.
 
 ### Transcript pipeline
 
@@ -66,9 +82,16 @@ layer anymore.
 - **Resume token is exact**: `coverage.next_start` is never rounded (rounding 52.039 up to 52.04 once
   dropped segments). Tests page through `build_transcript_payload` on the real fixture with the token
   round-tripped through JSON.
-- **Works behind a reverse proxy**: the SDK's `sse_app()` defaults to localhost-only Host checking
+- **Works behind a reverse proxy**: `streamable_http_app()` defaults to localhost-only Host checking
   (421 on any public Host header). `server.transport_security_from_env()` disables it unless
-  `ALLOWED_HOSTS` is set; a test posts with a public Host header.
+  `ALLOWED_HOSTS` is set; a test posts to `/mcp` with a public Host header.
+- **Hashed refresh tokens**: raw refresh tokens are never written to `OAUTH_STATE_PATH`, only their
+  SHA-256 digests. A test reads the state file and checks that the raw token is absent.
+- **Single-use codes**: an authorization code is consumed on first exchange (`pop`); a second exchange
+  raises `invalid_grant`. Refresh tokens are not rotated: the same value is returned, with its expiry
+  pushed back.
+- **No CSP `form-action` on the consent page**: browsers apply `form-action` to the redirect after the
+  POST, which would block the return to Claude. Do not add it to the consent page headers.
 - **`transcript.py` has no I/O**: any test for it should run with no filesystem or subprocess access.
   If a change needs I/O in there, it belongs in `ytdlp.py` instead.
 - **Tempdir isolation**: concurrent transcript requests must not be able to delete or clobber each
@@ -108,7 +131,11 @@ docker compose up -d --build  # local container
   hand-written stand-ins — don't replace them with synthetic VTT unless a synthetic case is what's
   actually being tested.
 - ruff config: line-length 100, `select = ["E", "F", "I", "UP", "B", "SIM"]`.
-- No n8n compatibility, no API-key auth, no `AUTH_ENABLED` — auth is entirely the reverse proxy's job.
+- No n8n compatibility, no API-key auth, no `AUTH_ENABLED`. Auth is the built-in OAuth flow; the consent
+  page has no login, so anyone who can reach the URL can approve; restrict access at the reverse proxy
+  if that matters (see README).
+- Config env vars: `MCP_BASE_URL` (public URL, no path; OAuth issuer and resource URL) and
+  `OAUTH_STATE_PATH` (state file; `/data/oauth.json` in the image, `/data` writable by uid 1000).
 
 ## Release flow
 
@@ -121,7 +148,10 @@ docker compose up -d --build  # local container
 
 ## CI
 
-`.github/workflows/ci.yml` runs on every PR and push to `main`: lint + test, then a Docker build with a
-smoke test (container starts, `/health` returns 200, `python -m yt_dlp --version` and `deno --version`
-both succeed inside the image). All third-party Actions are pinned to a commit SHA with a version
-comment; Dependabot keeps `github-actions`, `docker`, and `uv` (daily, because of yt-dlp) current.
+`.github/workflows/ci.yml` runs on every PR and push to `main`: lint + test, then a Docker build with
+smoke tests: the container starts and `/health` returns 200; `python -m yt_dlp --version`, `deno --version`
+and the Chrome impersonation target all work inside the image; with `MCP_BASE_URL=https://mcp.example.org`
+and a proxied `Host` header, POST `/mcp` without a token gives 401, `/.well-known/oauth-protected-resource/mcp`
+gives 200, `POST /register` gives 201, and `/data/oauth.json` exists in the container. All third-party
+Actions are pinned to a commit SHA with a version comment; Dependabot keeps `github-actions`, `docker`,
+and `uv` (daily, because of yt-dlp) current.

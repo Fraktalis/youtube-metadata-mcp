@@ -189,19 +189,37 @@ def test_legacy_test_metadata_route_removed():
 # --- Reverse-proxy Host header (regression: SDK default rejected it with 421) ---
 
 PUBLIC_HOST = "yt-transcript-mcp.example.org"
-BOGUS_SESSION = "/messages/?session_id=00000000000000000000000000000000"
+MCP_ACCEPT = "application/json, text/event-stream"
+INITIALIZE_BODY = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": {"name": "host-test", "version": "0"},
+    },
+}
 
 
-def test_public_host_header_is_accepted_by_default():
-    from starlette.testclient import TestClient
+def _mcp_headers(token: str, host: str | None = None) -> dict[str, str]:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": MCP_ACCEPT,
+        "Content-Type": "application/json",
+    }
+    if host is not None:
+        headers["Host"] = host
+    return headers
 
-    from youtube_mcp.server import app
 
-    client = TestClient(app)
-    resp = client.post(BOGUS_SESSION, json={}, headers={"Host": PUBLIC_HOST})
-    # Reaches the session lookup (unknown session), not the host check.
+def test_public_host_header_is_accepted_by_default(live_client, mcp_token):
+    # Authenticated, so a 401 cannot stand in for "the host check passed".
+    resp = live_client.post(
+        "/mcp", json=INITIALIZE_BODY, headers=_mcp_headers(mcp_token, host=PUBLIC_HOST)
+    )
     assert resp.status_code != 421
-    assert resp.status_code in (400, 404)
+    assert resp.status_code == 200
 
 
 def test_allowed_hosts_env_enables_host_check():
@@ -212,13 +230,43 @@ def test_allowed_hosts_env_enables_host_check():
 
     security = transport_security_from_env({"ALLOWED_HOSTS": PUBLIC_HOST})
     assert security.enable_dns_rebinding_protection is True
-    app = MCPServer("t").sse_app(transport_security=security)
-    client = TestClient(app)
-    assert client.post(BOGUS_SESSION, json={}, headers={"Host": "evil.test"}).status_code == 421
-    assert client.post(BOGUS_SESSION, json={}, headers={"Host": PUBLIC_HOST}).status_code != 421
+    # Unauthenticated on purpose: no auth layer here that could mask the Host check.
+    app = MCPServer("t").streamable_http_app(stateless_http=True, transport_security=security)
+    with TestClient(app) as client:
+        headers = {"Accept": MCP_ACCEPT, "Content-Type": "application/json"}
+        evil = client.post("/mcp", json=INITIALIZE_BODY, headers={**headers, "Host": "evil.test"})
+        assert evil.status_code == 421
+        good = client.post("/mcp", json=INITIALIZE_BODY, headers={**headers, "Host": PUBLIC_HOST})
+        assert good.status_code != 421
+
+
+def test_live_app_without_allowed_hosts_ignores_foreign_host(live_client, mcp_token):
+    # Same invariant on the live app: with a valid token, an unlisted Host still
+    # reaches the transport and is judged on its own merits (the live app has no
+    # ALLOWED_HOSTS, so it must not be 421 here either).
+    resp = live_client.post(
+        "/mcp", json=INITIALIZE_BODY, headers=_mcp_headers(mcp_token, host="evil.test")
+    )
+    assert resp.status_code != 421
 
 
 def test_transport_security_disabled_without_env():
     from youtube_mcp.server import transport_security_from_env
 
     assert transport_security_from_env({}).enable_dns_rebinding_protection is False
+
+
+# --- Legacy SSE transport is gone ---
+
+
+def test_legacy_sse_get_is_404(live_client):
+    assert live_client.get("/sse").status_code == 404
+
+
+def test_legacy_sse_post_is_404(live_client):
+    assert live_client.post("/sse", json={}).status_code == 404
+
+
+def test_legacy_messages_post_is_404(live_client):
+    resp = live_client.post("/messages/?session_id=00000000000000000000000000000000", json={})
+    assert resp.status_code == 404

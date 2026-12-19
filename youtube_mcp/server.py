@@ -1,25 +1,45 @@
-"""FastMCP tools + Starlette app.
+"""MCP tools served over Streamable HTTP on `/mcp`, protected by a built-in OAuth server.
 
-SSE is mounted exactly as before (so the connector URL `/sse` keeps working)
-plus a `GET /health` endpoint for uptime checks. All legacy n8n JSON-RPC
-compatibility has been removed; auth is the reverse proxy's job.
+The SDK serves the OAuth endpoints (`/authorize`, `/token`, `/register`, metadata);
+`oauth.py` provides the provider and the `/consent` page. `GET /health` stays public
+for uptime checks.
 """
 
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any, Literal
 
 import anyio
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from youtube_mcp import __version__, transcript, ytdlp
+from youtube_mcp.oauth import SimpleOAuthProvider, consent_response
 
-mcp = MCPServer("youtube-transcript-custom", version=__version__)
+BASE_URL = os.environ.get("MCP_BASE_URL", f"http://localhost:{os.environ.get('PORT', '5000')}")
+BASE_URL = BASE_URL.rstrip("/")
+OAUTH_STATE_PATH = Path(os.environ.get("OAUTH_STATE_PATH", ".data/oauth.json"))
+
+oauth_provider = SimpleOAuthProvider(BASE_URL, OAUTH_STATE_PATH)
+
+mcp = MCPServer(
+    "youtube-transcript-custom",
+    version=__version__,
+    auth_server_provider=oauth_provider,
+    auth=AuthSettings(
+        issuer_url=BASE_URL,
+        resource_server_url=f"{BASE_URL}/mcp",
+        # Safe to skip the resource check: this provider only issues tokens for this server.
+        validate_token_resource=False,
+        client_registration_options=ClientRegistrationOptions(enabled=True),
+    ),
+)
 
 
 @mcp.tool()
@@ -125,10 +145,15 @@ async def health(request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok", "version": __version__})
 
 
-def transport_security_from_env(env: dict[str, str] | None = None) -> TransportSecuritySettings:
-    """Host/Origin checks for the SSE transport.
+@mcp.custom_route("/consent", methods=["GET", "POST"])
+async def consent(request: Request) -> Response:
+    return await consent_response(request, oauth_provider)
 
-    The SDK's sse_app() defaults to host="127.0.0.1", which silently enables DNS
+
+def transport_security_from_env(env: dict[str, str] | None = None) -> TransportSecuritySettings:
+    """Host/Origin checks for the Streamable HTTP transport.
+
+    The SDK's streamable_http_app() defaults to host="127.0.0.1", which silently enables DNS
     rebinding protection with only localhost allowed: behind a reverse proxy every
     request then carries the public Host header and gets a 421. This server is
     meant to sit behind a proxy, so the check is off unless ALLOWED_HOSTS
@@ -144,5 +169,9 @@ def transport_security_from_env(env: dict[str, str] | None = None) -> TransportS
     )
 
 
-app = mcp.sse_app(transport_security=transport_security_from_env())
+app = mcp.streamable_http_app(
+    streamable_http_path="/mcp",
+    stateless_http=True,
+    transport_security=transport_security_from_env(),
+)
 app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")

@@ -10,10 +10,17 @@ services:
 
     restart: unless-stopped
 
+    environment:
+      MCP_BASE_URL: http://localhost:5000
+
     ports:
       - "5000:5000"
 
+    volumes:
+      - oauth-data:/data
+
     labels:
-      # Auth and TLS are handled by the reverse proxy in front of this
-      # service; the app itself has no auth of its own.
       - "wud.watch=false"
+
+volumes:
+  oauth-data:

@@ -45,14 +45,17 @@ FROM base AS runtime
 # Deno (JS runtime required by yt-dlp EJS for YouTube challenges) and
 # yt-dlp-ejs come from the locked `yt-dlp[default,deno,pin-curl-cffi]` extras in .venv/bin.
 
+# /data holds OAuth client registrations and refresh tokens: mount a volume on it.
 RUN groupadd --system --gid 1000 app \
-    && useradd --system --uid 1000 --gid app --create-home --shell /usr/sbin/nologin app
+    && useradd --system --uid 1000 --gid app --create-home --shell /usr/sbin/nologin app \
+    && mkdir /data && chown app:app /data
 
 WORKDIR /app
 COPY --from=builder --chown=app:app /app /app
 
 ENV PYTHONUNBUFFERED=1 \
-    PATH=/app/.venv/bin:$PATH
+    PATH=/app/.venv/bin:$PATH \
+    OAUTH_STATE_PATH=/data/oauth.json
 
 USER app
 
